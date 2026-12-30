@@ -513,7 +513,7 @@ public partial class PackingWindow : Window
 
             {
 
-                await TryLaunchInstallerAsync(setupPath);
+                await TryLaunchInstallerAsync(setupPath, release.Version);
 
             }
 
@@ -645,11 +645,16 @@ public partial class PackingWindow : Window
 
         {
 
-            if (_downloadedVersion != release.Version || !File.Exists(destination))
+            if (!UpdateChecker.IsInstallerReady(destination, release.Version))
 
             {
 
                 await _updateChecker.DownloadAsync(release, destination, progress, token);
+                if (!UpdateChecker.IsInstallerReady(destination, release.Version))
+                {
+                    throw new InvalidOperationException(
+                        $"The downloaded installer does not match v{release.Version}. Please try again.");
+                }
 
                 _downloadedVersion = release.Version;
 
@@ -681,7 +686,7 @@ public partial class PackingWindow : Window
 
             {
 
-                var launched = await TryLaunchInstallerAsync(destination);
+                var launched = await TryLaunchInstallerAsync(destination, release.Version);
 
                 if (!launched)
 
@@ -743,13 +748,13 @@ public partial class PackingWindow : Window
 
 
 
-    private async Task<bool> TryLaunchInstallerAsync(string setupPath)
+    private async Task<bool> TryLaunchInstallerAsync(string setupPath, string version)
 
     {
 
         var launched = await UpdateChecker.LaunchInstallerAndExitAsync(
 
-            setupPath, "install the update");
+            setupPath, "install the update", version);
 
 
 

@@ -202,10 +202,14 @@ The lookup API is hosted on Render as **"Flipkart VMS Server2.0"** (Render proje
 - App: build new installer, install over the old one. Profiles and DPAPI config
   survive (they live in `%LocalAppData%`).
 - **Automatic updates (implemented 2026-10-24):** the desktop app checks the latest
-  GitHub Release on startup, every 4 h, and on demand (click the version in the
+  GitHub Release on startup, every 1 h, and on demand (click the version in the
   selection window). When a newer `YouthnicPackingDeskSetup.exe` asset exists, an
   "Update available" button appears; one click downloads and runs the installer, which
-  installs over the old version. To ship an update: bump the tag (`git tag v1.0.1 &&
-  git push origin v1.0.1`) — the release workflow builds and publishes everything.
+  installs over the old version. The updater verifies the downloaded installer's
+  version before marking it ready, so a previously downloaded older installer is
+  replaced rather than reused. Inno Setup keeps a stable `AppId`, so the new installer
+  upgrades the existing installation in place. To ship an update: bump the tag
+  (`git tag v1.0.1 && git push origin v1.0.1`) — the release workflow builds and
+  publishes everything.
 - Never enable automatic updates on packing PCs during working hours; update between
   shifts — the button notifies, the operator chooses when to install.

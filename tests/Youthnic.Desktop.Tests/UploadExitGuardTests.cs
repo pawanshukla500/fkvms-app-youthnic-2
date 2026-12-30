@@ -123,6 +123,45 @@ public class UploadExitPolicyTests
         Assert.Equal(0, decision.PendingCount);
         Assert.Equal(0, decision.ErrorCount);
     }
+
+    [Theory]
+    [InlineData(2, 0, UploadExitBlockReason.PendingUploads)]
+    [InlineData(0, 3, UploadExitBlockReason.ErrorUploads)]
+    [InlineData(2, 3, UploadExitBlockReason.PendingAndErrorUploads)]
+    public void InactiveSession_WithRetainedUploadEvidence_StillBlocks(
+        int pending,
+        int errors,
+        UploadExitBlockReason expectedReason)
+    {
+        var snapshot = new UploadSafetySnapshot(
+            SessionActive: false,
+            ProbeSucceeded: false,
+            LastSuccessfulProbeUtc: null,
+            PendingCount: pending,
+            ErrorCount: errors);
+
+        var decision = UploadExitPolicy.Evaluate(
+            snapshot,
+            packingSessionActive: false,
+            packingCloseConfirmed: false,
+            nowUtc: Now);
+
+        Assert.False(decision.IsAllowed);
+        Assert.Equal(expectedReason, decision.Reason);
+    }
+
+    [Fact]
+    public void NullSnapshot_BlocksAsUnknown()
+    {
+        var decision = UploadExitPolicy.Evaluate(
+            snapshot: null,
+            packingSessionActive: false,
+            packingCloseConfirmed: false,
+            nowUtc: Now);
+
+        Assert.False(decision.IsAllowed);
+        Assert.Equal(UploadExitBlockReason.UploadStateUnknown, decision.Reason);
+    }
 }
 
 public class UploadExitGuardTests

@@ -68,9 +68,11 @@ public sealed class VmsAutomationService : IDisposable
     private CancellationTokenSource? _loopCts;
     private volatile bool _tickInProgress;
     private readonly SemaphoreSlim _probeGate = new(1, 1);
+    private readonly object _stateGate = new();
+    private long _sessionGeneration;
     private bool _sessionAttached;
-    private volatile bool _lastProbeSucceeded;
-    private long _lastSuccessfulProbeUtcTicks;
+    private UploadSafetySnapshot _latestSnapshot =
+        new(SessionActive: false, ProbeSucceeded: false, LastSuccessfulProbeUtc: null, PendingCount: 0, ErrorCount: 0);
 
     private int _missingDomTicks;
     private bool _disconnectReported;
@@ -85,7 +87,13 @@ public sealed class VmsAutomationService : IDisposable
     public bool IsPackingActive => State == AutomationState.Packing;
 
     /// <summary>True while a VMS page is attached to this automation service.</summary>
-    public bool HasActiveSession => _sessionAttached;
+    public bool HasActiveSession
+    {
+        get
+        {
+            lock (_stateGate) return _sessionAttached;
+        }
+    }
 
     /// <summary>Number of videos currently in the VMS upload queue waiting to finish uploading.</summary>
     public int PendingRequestsCount => Volatile.Read(ref _pendingRequestsCount);
@@ -121,20 +129,36 @@ public sealed class VmsAutomationService : IDisposable
     /// </summary>
     public void Attach(WebView2 webView)
     {
-        _webView = webView;
-        _sessionAttached = true;
-        _lastProbeSucceeded = false;
-        Interlocked.Exchange(ref _lastSuccessfulProbeUtcTicks, 0);
+        lock (_stateGate)
+        {
+            _webView = webView;
+            _sessionAttached = true;
+            _sessionGeneration++;
+            PublishSnapshotLocked(
+                sessionActive: true,
+                probeSucceeded: false,
+                lastSuccessfulProbeUtc: null,
+                pendingCount: PendingRequestsCount,
+                errorCount: ErrorRequestsCount);
+        }
     }
 
     /// <summary>Starts background automation against the specified WebView2 instance.</summary>
     public void Start(WebView2 webView, Marketplace marketplace, MarketplaceConfig config)
     {
         Stop();
-        _webView = webView;
-        _sessionAttached = true;
-        _lastProbeSucceeded = false;
-        Interlocked.Exchange(ref _lastSuccessfulProbeUtcTicks, 0);
+        lock (_stateGate)
+        {
+            _webView = webView;
+            _sessionAttached = true;
+            _sessionGeneration++;
+            PublishSnapshotLocked(
+                sessionActive: true,
+                probeSucceeded: false,
+                lastSuccessfulProbeUtc: null,
+                pendingCount: PendingRequestsCount,
+                errorCount: ErrorRequestsCount);
+        }
         _marketplace = marketplace;
         _config = config;
         _missingDomTicks = 0;
@@ -182,9 +206,18 @@ public sealed class VmsAutomationService : IDisposable
         // Do not clear the last observed upload counts here. A caller may be
         // tearing down after an approved exit, and erasing evidence of a pending
         // upload would make the next safety decision look cleaner than it is.
-        _sessionAttached = false;
-        _lastProbeSucceeded = false;
-        _webView = null;
+        lock (_stateGate)
+        {
+            _sessionGeneration++;
+            _sessionAttached = false;
+            _webView = null;
+            PublishSnapshotLocked(
+                sessionActive: false,
+                probeSucceeded: false,
+                lastSuccessfulProbeUtc: null,
+                pendingCount: PendingRequestsCount,
+                errorCount: ErrorRequestsCount);
+        }
     }
 
     /// <inheritdoc/>
@@ -200,17 +233,24 @@ public sealed class VmsAutomationService : IDisposable
     /// </summary>
     public UploadSafetySnapshot GetUploadSafetySnapshot()
     {
-        var ticks = Interlocked.Read(ref _lastSuccessfulProbeUtcTicks);
-        DateTimeOffset? lastProbe = ticks == 0
-            ? null
-            : new DateTimeOffset(ticks, TimeSpan.Zero);
+        lock (_stateGate) return _latestSnapshot;
+    }
 
-        return new UploadSafetySnapshot(
-            SessionActive: _sessionAttached,
-            ProbeSucceeded: _lastProbeSucceeded,
-            LastSuccessfulProbeUtc: lastProbe,
-            PendingCount: PendingRequestsCount,
-            ErrorCount: ErrorRequestsCount);
+    private void PublishSnapshotLocked(
+        bool sessionActive,
+        bool probeSucceeded,
+        DateTimeOffset? lastSuccessfulProbeUtc,
+        int pendingCount,
+        int errorCount)
+    {
+        // Swap one immutable record so readers can never combine a timestamp
+        // from one probe with counts from another.
+        _latestSnapshot = new UploadSafetySnapshot(
+            sessionActive,
+            probeSucceeded,
+            lastSuccessfulProbeUtc,
+            Math.Max(0, pendingCount),
+            Math.Max(0, errorCount));
     }
 
     /// <summary>
@@ -219,9 +259,10 @@ public sealed class VmsAutomationService : IDisposable
     /// </summary>
     public async Task<UploadSafetySnapshot> RefreshUploadSafetySnapshotAsync(CancellationToken cancellationToken)
     {
-        if (!_sessionAttached)
+        var current = GetUploadSafetySnapshot();
+        if (!current.SessionActive)
         {
-            return UploadSafetySnapshot.NoActiveSession;
+            return current;
         }
 
         try
@@ -272,14 +313,31 @@ public sealed class VmsAutomationService : IDisposable
 
     private async Task<VmsProbe?> ProbeAndApplyAsync(CancellationToken ct)
     {
-        if (!_sessionAttached || _webView is null)
+        long generation;
+        lock (_stateGate)
         {
-            return null;
+            if (!_sessionAttached || _webView is null) return null;
+            generation = _sessionGeneration;
         }
 
         await _probeGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
+            lock (_stateGate)
+            {
+                if (generation != _sessionGeneration || !_sessionAttached) return null;
+
+                // Invalidate the previous snapshot before refreshing it. If
+                // this probe is still in flight (or fails), callers see
+                // "unknown" rather than a stale clean result.
+                PublishSnapshotLocked(
+                    sessionActive: true,
+                    probeSucceeded: false,
+                    lastSuccessfulProbeUtc: _latestSnapshot.LastSuccessfulProbeUtc,
+                    pendingCount: _latestSnapshot.PendingCount,
+                    errorCount: _latestSnapshot.ErrorCount);
+            }
+
             string? raw;
             try
             {
@@ -287,12 +345,11 @@ public sealed class VmsAutomationService : IDisposable
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
-                _lastProbeSucceeded = false;
                 throw;
             }
             catch (Exception ex)
             {
-                _lastProbeSucceeded = false;
+                InvalidateProbe(generation);
                 AppLog.Debug($"VmsAutomation: upload probe execution failed — {ex.Message}");
                 return null;
             }
@@ -300,18 +357,42 @@ public sealed class VmsAutomationService : IDisposable
             var probe = ParseProbe(raw);
             if (probe is null || string.IsNullOrWhiteSpace(probe.Url))
             {
-                _lastProbeSucceeded = false;
+                InvalidateProbe(generation);
                 return null;
             }
 
-            Interlocked.Exchange(ref _lastSuccessfulProbeUtcTicks, DateTimeOffset.UtcNow.UtcTicks);
-            _lastProbeSucceeded = true;
-            ApplyUploadCounts(probe.PendingCount, probe.ErrorCount);
-            return probe;
+            lock (_stateGate)
+            {
+                if (generation != _sessionGeneration || !_sessionAttached) return null;
+
+                ApplyUploadCounts(probe.PendingCount, probe.ErrorCount);
+                PublishSnapshotLocked(
+                    sessionActive: true,
+                    probeSucceeded: true,
+                    lastSuccessfulProbeUtc: DateTimeOffset.UtcNow,
+                    pendingCount: PendingRequestsCount,
+                    errorCount: ErrorRequestsCount);
+                return probe;
+            }
         }
         finally
         {
             _probeGate.Release();
+        }
+    }
+
+    private void InvalidateProbe(long generation)
+    {
+        lock (_stateGate)
+        {
+            if (generation != _sessionGeneration) return;
+
+            PublishSnapshotLocked(
+                sessionActive: _sessionAttached,
+                probeSucceeded: false,
+                lastSuccessfulProbeUtc: _latestSnapshot.LastSuccessfulProbeUtc,
+                pendingCount: _latestSnapshot.PendingCount,
+                errorCount: _latestSnapshot.ErrorCount);
         }
     }
 

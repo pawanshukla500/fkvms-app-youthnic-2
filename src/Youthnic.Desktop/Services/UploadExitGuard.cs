@@ -65,14 +65,7 @@ public static class UploadExitPolicy
         bool packingCloseConfirmed,
         DateTimeOffset nowUtc)
     {
-        if (snapshot is null || !snapshot.SessionActive)
-        {
-            // No VMS page has been attached, so there cannot be a VMS upload in
-            // flight from this desk (for example the marketplace selection screen).
-            return UploadExitDecision.Allow;
-        }
-
-        if (!IsFresh(snapshot, nowUtc))
+        if (snapshot is null)
         {
             return UploadExitDecision.Block(UploadExitBlockReason.UploadStateUnknown);
         }
@@ -80,6 +73,9 @@ public static class UploadExitPolicy
         var pending = Math.Max(0, snapshot.PendingCount);
         var errors = Math.Max(0, snapshot.ErrorCount);
 
+        // Retained counts are evidence even after the automation service has
+        // stopped. Never let "session inactive" erase a known outstanding
+        // upload and turn the decision into a fail-open.
         if (pending > 0 && errors > 0)
         {
             return UploadExitDecision.Block(UploadExitBlockReason.PendingAndErrorUploads, pending, errors);
@@ -93,6 +89,18 @@ public static class UploadExitPolicy
         if (errors > 0)
         {
             return UploadExitDecision.Block(UploadExitBlockReason.ErrorUploads, pending, errors);
+        }
+
+        if (!snapshot.SessionActive)
+        {
+            // No VMS page is attached and there is no retained upload evidence,
+            // so there is nothing this process can interrupt.
+            return UploadExitDecision.Allow;
+        }
+
+        if (!IsFresh(snapshot, nowUtc))
+        {
+            return UploadExitDecision.Block(UploadExitBlockReason.UploadStateUnknown);
         }
 
         if (packingSessionActive && !packingCloseConfirmed)

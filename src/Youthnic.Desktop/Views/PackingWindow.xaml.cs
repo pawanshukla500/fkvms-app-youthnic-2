@@ -1125,6 +1125,8 @@ public partial class PackingWindow : Window
 
     {
 
+        if (_exitCheckInProgress) return;
+
         AppLog.Info("PackingWindow: manual session restart");
 
         StatusText.Text = string.Empty;
@@ -1516,6 +1518,12 @@ public partial class PackingWindow : Window
         CheckUpdatesButton.IsEnabled = !busy;
 
         SettingsButton.IsEnabled = !busy;
+
+        RestartButton.IsEnabled = !busy;
+
+        SwitchDeskButton.IsEnabled = !busy;
+
+        ExitAppButton.IsEnabled = !busy;
 
     }
 

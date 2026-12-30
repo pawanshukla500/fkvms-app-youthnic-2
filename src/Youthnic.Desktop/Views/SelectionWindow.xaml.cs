@@ -179,7 +179,7 @@ public partial class SelectionWindow : Window
 
             if (res == MessageBoxResult.Yes)
             {
-                await TryLaunchInstallerAsync(setupPath);
+                await TryLaunchInstallerAsync(setupPath, release.Version);
             }
         }
     }
@@ -237,12 +237,16 @@ public partial class SelectionWindow : Window
         try
         {
             // Already downloaded this exact version? Skip the network trip.
-            if (_downloadedVersion == release.Version && File.Exists(destination)) { /* go straight to install prompt */ }
-            else
+            if (!UpdateChecker.IsInstallerReady(destination, release.Version))
             {
                 await _updateChecker.DownloadAsync(release, destination, progress, token);
-                _downloadedVersion = release.Version;
+                if (!UpdateChecker.IsInstallerReady(destination, release.Version))
+                {
+                    throw new InvalidOperationException(
+                        $"The downloaded installer does not match v{release.Version}. Please try again.");
+                }
             }
+            _downloadedVersion = release.Version;
 
             DownloadProgressText.Visibility = Visibility.Collapsed;
 
@@ -255,7 +259,7 @@ public partial class SelectionWindow : Window
                 MessageBoxButton.YesNo, MessageBoxImage.Question);
             if (install == MessageBoxResult.Yes)
             {
-                var launched = await TryLaunchInstallerAsync(destination);
+                var launched = await TryLaunchInstallerAsync(destination, release.Version);
                 if (!launched)
                 {
                     UpdateButton.IsEnabled = true;
@@ -286,10 +290,10 @@ public partial class SelectionWindow : Window
         }
     }
 
-    private async Task<bool> TryLaunchInstallerAsync(string setupPath)
+    private async Task<bool> TryLaunchInstallerAsync(string setupPath, string version)
     {
         var launched = await UpdateChecker.LaunchInstallerAndExitAsync(
-            setupPath, "install the update");
+            setupPath, "install the update", version);
 
         if (!launched)
         {

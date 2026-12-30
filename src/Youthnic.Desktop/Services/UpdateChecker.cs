@@ -30,9 +30,7 @@ public sealed class UpdateChecker : IDisposable
     private readonly DispatcherTimer _timer;
     private ReleaseInfo? _pending;
     private static readonly SemaphoreSlim DownloadLock = new(1, 1);
-    private static Task? _activeDownloadTask;
-    private static string? _activeDownloadVersion;
-    private static string? _activeDownloadDest;
+    private const long MinInstallerBytes = 1024 * 1024;
 
     /// <summary>Initializes a new instance of <see cref="UpdateChecker"/> to periodically poll GitHub releases.</summary>
     public UpdateChecker(Dispatcher dispatcher)
@@ -84,20 +82,22 @@ public sealed class UpdateChecker : IDisposable
             AppLog.Info($"UpdateChecker: update available — v{release.Version} (running v{current})");
             _ = _dispatcher.BeginInvoke(() => UpdateAvailable?.Invoke(release));
 
-            // Auto-pull (download) the new installer in background so it is ready for instant install
+            // Auto-pull (download) the new installer in background so it is ready for instant install.
+            // Never trust a pre-existing file at the fixed path: it may be an older release.
             _ = Task.Run(async () =>
             {
                 try
                 {
                     var destination = Path.Combine(UpdatesDir, SetupAssetName);
-                    if (File.Exists(destination))
+                    AppLog.Info($"UpdateChecker: ensuring installer v{release.Version} is current at {destination}...");
+                    var ready = await EnsureInstallerForReleaseAsync(
+                        release, destination, CancellationToken.None).ConfigureAwait(false);
+                    if (!ready)
                     {
-                        _ = _dispatcher.BeginInvoke(() => UpdateReadyToInstall?.Invoke(release, destination));
+                        AppLog.Warn($"UpdateChecker: installer v{release.Version} is not ready after download");
                         return;
                     }
 
-                    AppLog.Info($"UpdateChecker: auto-pulling update v{release.Version} to {destination}...");
-                    await DownloadAsync(release, destination, null, CancellationToken.None).ConfigureAwait(false);
                     AppLog.Info($"UpdateChecker: auto-pull complete for v{release.Version}");
                     _ = _dispatcher.BeginInvoke(() => UpdateReadyToInstall?.Invoke(release, destination));
                 }
@@ -127,57 +127,132 @@ public sealed class UpdateChecker : IDisposable
     {
         Directory.CreateDirectory(Path.GetDirectoryName(destinationPath)!);
 
-        // Fast-path: if valid setup matching this release already exists on disk, reuse immediately
-        var versionMetaPath = destinationPath + ".version";
-        try
+        // Fast-path: if valid setup matching this release already exists on disk, reuse immediately.
+        if (IsInstallerReady(destinationPath, release.Version))
         {
-            if (File.Exists(destinationPath) && File.Exists(versionMetaPath))
-            {
-                var storedVersion = (await File.ReadAllTextAsync(versionMetaPath, ct).ConfigureAwait(false)).Trim();
-                var info = new FileInfo(destinationPath);
-                if (string.Equals(storedVersion, release.Version, StringComparison.OrdinalIgnoreCase) && info.Length > 1024 * 1024)
-                {
-                    progress?.Report(1.0);
-                    return;
-                }
-            }
+            progress?.Report(1.0);
+            return;
         }
-        catch { }
 
-        Task downloadTask;
+        // Serialize transfers so an older release can never finish after a newer one
+        // and overwrite it at the shared destination path.
         await DownloadLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            // Coalesce concurrent requests only when both version and destination match
-            if (_activeDownloadTask is not null &&
-                string.Equals(_activeDownloadVersion, release.Version, StringComparison.OrdinalIgnoreCase) &&
-                string.Equals(_activeDownloadDest, destinationPath, StringComparison.OrdinalIgnoreCase))
+            if (IsInstallerReady(destinationPath, release.Version))
             {
-                downloadTask = _activeDownloadTask;
+                progress?.Report(1.0);
+                return;
             }
-            else
+
+            // Never replace a valid newer installer with an older release.
+            var existingVersion = ReadDownloadedVersion(destinationPath);
+            if (existingVersion is not null && IsNewerVersion(release.Version, existingVersion))
             {
-                _activeDownloadVersion = release.Version;
-                _activeDownloadDest = destinationPath;
-                downloadTask = _activeDownloadTask = PerformDownloadCoreAsync(release, destinationPath, ct);
+                AppLog.Info(
+                    $"UpdateChecker: keeping newer installer v{existingVersion}; " +
+                    $"not replacing it with v{release.Version}");
+                return;
             }
+
+            AppLog.Info($"UpdateChecker: downloading installer v{release.Version} to {destinationPath}...");
+            await PerformDownloadCoreAsync(release, destinationPath, ct).ConfigureAwait(false);
         }
         finally
         {
             DownloadLock.Release();
         }
 
-        // Each caller awaits the shared transfer with its own cancellation token
-        await downloadTask.WaitAsync(ct).ConfigureAwait(false);
         progress?.Report(1.0);
+    }
+
+    /// <summary>
+    /// Ensures <paramref name="destinationPath"/> contains the installer for
+    /// <paramref name="release"/>. Returns false when the download failed or the
+    /// resulting file does not match the requested release.
+    /// </summary>
+    internal async Task<bool> EnsureInstallerForReleaseAsync(
+        ReleaseInfo release, string destinationPath, CancellationToken ct)
+    {
+        try
+        {
+            if (IsInstallerReady(destinationPath, release.Version)) return true;
+
+            await DownloadAsync(release, destinationPath, null, ct).ConfigureAwait(false);
+            return IsInstallerReady(destinationPath, release.Version);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            return false;
+        }
+        catch (Exception ex)
+        {
+            AppLog.Debug($"UpdateChecker: download failed for v{release.Version} — {ex.Message}");
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// True only when the file at <paramref name="destinationPath"/> is a usable
+    /// installer whose sidecar version matches <paramref name="version"/>.
+    /// </summary>
+    public static bool IsInstallerReady(string destinationPath, string version)
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(version)) return false;
+            if (!IsUsableInstaller(destinationPath)) return false;
+
+            var versionMetaPath = destinationPath + ".version";
+            if (!File.Exists(versionMetaPath)) return false;
+
+            var storedVersion = File.ReadAllText(versionMetaPath).Trim();
+            return string.Equals(storedVersion, version, StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static string? ReadDownloadedVersion(string destinationPath)
+    {
+        try
+        {
+            if (!IsUsableInstaller(destinationPath)) return null;
+
+            var versionMetaPath = destinationPath + ".version";
+            if (!File.Exists(versionMetaPath)) return null;
+
+            var storedVersion = File.ReadAllText(versionMetaPath).Trim();
+            return string.IsNullOrWhiteSpace(storedVersion) ? null : storedVersion;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static bool IsUsableInstaller(string destinationPath)
+    {
+        try
+        {
+            return File.Exists(destinationPath) &&
+                   new FileInfo(destinationPath).Length > MinInstallerBytes;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     private async Task PerformDownloadCoreAsync(
         ReleaseInfo release, string destinationPath, CancellationToken ct)
     {
-        // Use unique part filename per download to eliminate file collision
+        // Use unique part filenames per download to eliminate file collisions.
         var tempPath = destinationPath + $".{release.Version}.{Guid.NewGuid():N}.part";
         var versionMetaPath = destinationPath + ".version";
+        var versionMetaTempPath = versionMetaPath + $".{Guid.NewGuid():N}.tmp";
         try
         {
             using var request = new HttpRequestMessage(HttpMethod.Get, release.SetupAssetUrl);
@@ -186,6 +261,8 @@ public sealed class UpdateChecker : IDisposable
                 request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
             response.EnsureSuccessStatusCode();
 
+            var expectedBytes = response.Content.Headers.ContentLength ?? -1L;
+            long totalBytes = 0;
             await using var input = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
 
             await using (var output = new FileStream(
@@ -196,34 +273,32 @@ public sealed class UpdateChecker : IDisposable
                 while ((read = await input.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
                 {
                     await output.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
+                    totalBytes += read;
                 }
             }
 
+            if (expectedBytes > 0 && totalBytes != expectedBytes)
+            {
+                throw new IOException(
+                    $"Incomplete installer download: expected {expectedBytes} bytes, got {totalBytes}.");
+            }
+            if (totalBytes <= MinInstallerBytes)
+            {
+                throw new IOException(
+                    $"Downloaded installer is unexpectedly small ({totalBytes} bytes).");
+            }
+
+            // Replace the installer first, then its version marker. If the app stops
+            // between the two moves, the old marker forces a safe re-download.
             File.Move(tempPath, destinationPath, overwrite: true);
-            try { await File.WriteAllTextAsync(versionMetaPath, release.Version, ct).ConfigureAwait(false); } catch { }
+            await File.WriteAllTextAsync(versionMetaTempPath, release.Version, ct).ConfigureAwait(false);
+            File.Move(versionMetaTempPath, versionMetaPath, overwrite: true);
         }
         catch
         {
             TryDeleteQuiet(tempPath);
+            TryDeleteQuiet(versionMetaTempPath);
             throw;
-        }
-        finally
-        {
-            await DownloadLock.WaitAsync(CancellationToken.None).ConfigureAwait(false);
-            try
-            {
-                if (string.Equals(_activeDownloadVersion, release.Version, StringComparison.OrdinalIgnoreCase) &&
-                    string.Equals(_activeDownloadDest, destinationPath, StringComparison.OrdinalIgnoreCase))
-                {
-                    _activeDownloadTask = null;
-                    _activeDownloadVersion = null;
-                    _activeDownloadDest = null;
-                }
-            }
-            finally
-            {
-                DownloadLock.Release();
-            }
         }
     }
 
@@ -234,12 +309,22 @@ public sealed class UpdateChecker : IDisposable
     public static Func<string, Task<bool>>? ExitAuthorizer { get; set; }
 
     /// <summary>
-    /// Launches the downloaded Inno installer only after the app-level exit gate
-    /// confirms no VMS uploads are pending or stuck. Returns false when the exit
-    /// was blocked or the installer could not be started; the app keeps running.
+    /// Launches the downloaded Inno installer only after verifying the file matches
+    /// <paramref name="expectedVersion"/> and the app-level exit gate confirms no
+    /// VMS uploads are pending or stuck. Returns false when the exit was blocked or
+    /// the installer could not be started; the app keeps running.
     /// </summary>
-    public static async Task<bool> LaunchInstallerAndExitAsync(string setupPath, string reason)
+    public static async Task<bool> LaunchInstallerAndExitAsync(
+        string setupPath, string reason, string? expectedVersion = null)
     {
+        if (expectedVersion is not null && !IsInstallerReady(setupPath, expectedVersion))
+        {
+            AppLog.Warn(
+                $"UpdateChecker: installer launch blocked — '{setupPath}' " +
+                $"is not a verified v{expectedVersion} installer");
+            return false;
+        }
+
         if (ExitAuthorizer is not null)
         {
             bool authorized;

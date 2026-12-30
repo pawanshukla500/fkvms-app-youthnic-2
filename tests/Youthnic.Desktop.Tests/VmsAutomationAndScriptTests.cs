@@ -518,5 +518,7 @@ public class VmsAutomationAndScriptTests
         Assert.Equal(0, service.PendingRequestsCount);
         Assert.Equal(0, service.ErrorRequestsCount);
         Assert.False(service.HasPendingOrStuckUploads);
+        Assert.False(service.HasActiveSession);
+        Assert.False(service.GetUploadSafetySnapshot().SessionActive);
     }
 }

@@ -67,6 +67,12 @@ public sealed class VmsAutomationService : IDisposable
 
     private CancellationTokenSource? _loopCts;
     private volatile bool _tickInProgress;
+    private readonly SemaphoreSlim _probeGate = new(1, 1);
+    private readonly object _stateGate = new();
+    private long _sessionGeneration;
+    private bool _sessionAttached;
+    private UploadSafetySnapshot _latestSnapshot =
+        new(SessionActive: false, ProbeSucceeded: false, LastSuccessfulProbeUtc: null, PendingCount: 0, ErrorCount: 0);
 
     private int _missingDomTicks;
     private bool _disconnectReported;
@@ -80,11 +86,24 @@ public sealed class VmsAutomationService : IDisposable
     /// <summary>True when the VMS DOM is in the active packing view ready for AWB scanning.</summary>
     public bool IsPackingActive => State == AutomationState.Packing;
 
+    /// <summary>True while a VMS page is attached to this automation service.</summary>
+    public bool HasActiveSession
+    {
+        get
+        {
+            lock (_stateGate) return _sessionAttached;
+        }
+    }
+
     /// <summary>Number of videos currently in the VMS upload queue waiting to finish uploading.</summary>
-    public int PendingRequestsCount { get; private set; }
+    public int PendingRequestsCount => Volatile.Read(ref _pendingRequestsCount);
+
+    private int _pendingRequestsCount;
 
     /// <summary>Number of stuck / failed video uploads in the VMS that need retry.</summary>
-    public int ErrorRequestsCount { get; private set; }
+    public int ErrorRequestsCount => Volatile.Read(ref _errorRequestsCount);
+
+    private int _errorRequestsCount;
 
     /// <summary>True when any recorded video is uploading or stuck in error state.</summary>
     public bool HasPendingOrStuckUploads => PendingRequestsCount > 0 || ErrorRequestsCount > 0;
@@ -104,11 +123,42 @@ public sealed class VmsAutomationService : IDisposable
         _dispatcher = dispatcher;
     }
 
+    /// <summary>
+    /// Attaches the live VMS WebView before navigation completes so an early close
+    /// attempt is still checked against the page instead of being assumed safe.
+    /// </summary>
+    public void Attach(WebView2 webView)
+    {
+        lock (_stateGate)
+        {
+            _webView = webView;
+            _sessionAttached = true;
+            _sessionGeneration++;
+            PublishSnapshotLocked(
+                sessionActive: true,
+                probeSucceeded: false,
+                lastSuccessfulProbeUtc: null,
+                pendingCount: PendingRequestsCount,
+                errorCount: ErrorRequestsCount);
+        }
+    }
+
     /// <summary>Starts background automation against the specified WebView2 instance.</summary>
     public void Start(WebView2 webView, Marketplace marketplace, MarketplaceConfig config)
     {
         Stop();
-        _webView = webView;
+        lock (_stateGate)
+        {
+            _webView = webView;
+            _sessionAttached = true;
+            _sessionGeneration++;
+            PublishSnapshotLocked(
+                sessionActive: true,
+                probeSucceeded: false,
+                lastSuccessfulProbeUtc: null,
+                pendingCount: PendingRequestsCount,
+                errorCount: ErrorRequestsCount);
+        }
         _marketplace = marketplace;
         _config = config;
         _missingDomTicks = 0;
@@ -139,7 +189,11 @@ public sealed class VmsAutomationService : IDisposable
         AppLog.Info($"VmsAutomation: updated credentials/feed for {_marketplace} (User: {config.Username}, Feed: {config.FeedId})");
     }
 
-    /// <summary>Stops the background DOM automation monitoring loop and resets request counters.</summary>
+    /// <summary>
+    /// Stops the background DOM automation monitoring loop. Last observed upload
+    /// counts are retained as evidence; only a successful fresh probe can clear
+    /// them.
+    /// </summary>
     public void Stop()
     {
         _loopCts?.Cancel();
@@ -148,12 +202,85 @@ public sealed class VmsAutomationService : IDisposable
         _loginSubmitted = false;
         _loginSubmittedTicks = 0;
         _connectClicked = false;
-        PendingRequestsCount = 0;
-        ErrorRequestsCount = 0;
+
+        // Do not clear the last observed upload counts here. A caller may be
+        // tearing down after an approved exit, and erasing evidence of a pending
+        // upload would make the next safety decision look cleaner than it is.
+        lock (_stateGate)
+        {
+            _sessionGeneration++;
+            _sessionAttached = false;
+            _webView = null;
+            PublishSnapshotLocked(
+                sessionActive: false,
+                probeSucceeded: false,
+                lastSuccessfulProbeUtc: null,
+                pendingCount: PendingRequestsCount,
+                errorCount: ErrorRequestsCount);
+        }
     }
 
     /// <inheritdoc/>
-    public void Dispose() => Stop();
+    public void Dispose()
+    {
+        Stop();
+        _probeGate.Dispose();
+    }
+
+    /// <summary>
+    /// Captures the current upload state without forcing a new probe. OS
+    /// session-ending callbacks use this because they cannot await WebView2.
+    /// </summary>
+    public UploadSafetySnapshot GetUploadSafetySnapshot()
+    {
+        lock (_stateGate) return _latestSnapshot;
+    }
+
+    private void PublishSnapshotLocked(
+        bool sessionActive,
+        bool probeSucceeded,
+        DateTimeOffset? lastSuccessfulProbeUtc,
+        int pendingCount,
+        int errorCount)
+    {
+        // Swap one immutable record so readers can never combine a timestamp
+        // from one probe with counts from another.
+        _latestSnapshot = new UploadSafetySnapshot(
+            sessionActive,
+            probeSucceeded,
+            lastSuccessfulProbeUtc,
+            Math.Max(0, pendingCount),
+            Math.Max(0, errorCount));
+    }
+
+    /// <summary>
+    /// Forces a live VMS DOM probe and returns the resulting safety snapshot.
+    /// Used by the exit guard immediately before any exit decision.
+    /// </summary>
+    public async Task<UploadSafetySnapshot> RefreshUploadSafetySnapshotAsync(CancellationToken cancellationToken)
+    {
+        var current = GetUploadSafetySnapshot();
+        if (!current.SessionActive)
+        {
+            return current;
+        }
+
+        try
+        {
+            await ProbeAndApplyAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            // The caller's timeout/cancellation is represented by the failed
+            // probe flag, which makes the exit policy fail closed.
+        }
+        catch (Exception ex)
+        {
+            AppLog.Debug($"VmsAutomation: on-demand upload probe failed — {ex.Message}");
+        }
+
+        return GetUploadSafetySnapshot();
+    }
 
     private async Task LoopAsync(CancellationToken ct)
     {
@@ -184,35 +311,127 @@ public sealed class VmsAutomationService : IDisposable
         }
     }
 
-    private async Task TickAsync(CancellationToken ct)
+    private async Task<VmsProbe?> ProbeAndApplyAsync(CancellationToken ct)
     {
-        var raw = await EvalOnUiAsync(VmsScripts.Probe).ConfigureAwait(false);
-        if (string.IsNullOrWhiteSpace(raw)) return;
+        long generation;
+        lock (_stateGate)
+        {
+            if (!_sessionAttached || _webView is null) return null;
+            generation = _sessionGeneration;
+        }
 
-        VmsProbe? probe;
+        await _probeGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            lock (_stateGate)
+            {
+                if (generation != _sessionGeneration || !_sessionAttached) return null;
+
+                // Invalidate the previous snapshot before refreshing it. If
+                // this probe is still in flight (or fails), callers see
+                // "unknown" rather than a stale clean result.
+                PublishSnapshotLocked(
+                    sessionActive: true,
+                    probeSucceeded: false,
+                    lastSuccessfulProbeUtc: _latestSnapshot.LastSuccessfulProbeUtc,
+                    pendingCount: _latestSnapshot.PendingCount,
+                    errorCount: _latestSnapshot.ErrorCount);
+            }
+
+            string? raw;
+            try
+            {
+                raw = await EvalOnUiAsync(VmsScripts.Probe).WaitAsync(ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                InvalidateProbe(generation);
+                AppLog.Debug($"VmsAutomation: upload probe execution failed — {ex.Message}");
+                return null;
+            }
+
+            var probe = ParseProbe(raw);
+            if (probe is null || string.IsNullOrWhiteSpace(probe.Url))
+            {
+                InvalidateProbe(generation);
+                return null;
+            }
+
+            lock (_stateGate)
+            {
+                if (generation != _sessionGeneration || !_sessionAttached) return null;
+
+                ApplyUploadCounts(probe.PendingCount, probe.ErrorCount);
+                PublishSnapshotLocked(
+                    sessionActive: true,
+                    probeSucceeded: true,
+                    lastSuccessfulProbeUtc: DateTimeOffset.UtcNow,
+                    pendingCount: PendingRequestsCount,
+                    errorCount: ErrorRequestsCount);
+                return probe;
+            }
+        }
+        finally
+        {
+            _probeGate.Release();
+        }
+    }
+
+    private void InvalidateProbe(long generation)
+    {
+        lock (_stateGate)
+        {
+            if (generation != _sessionGeneration) return;
+
+            PublishSnapshotLocked(
+                sessionActive: _sessionAttached,
+                probeSucceeded: false,
+                lastSuccessfulProbeUtc: _latestSnapshot.LastSuccessfulProbeUtc,
+                pendingCount: _latestSnapshot.PendingCount,
+                errorCount: _latestSnapshot.ErrorCount);
+        }
+    }
+
+    private static VmsProbe? ParseProbe(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+
         try
         {
             var unquoted = JsonSerializer.Deserialize<string>(raw);
-            probe = string.IsNullOrWhiteSpace(unquoted)
+            return string.IsNullOrWhiteSpace(unquoted)
                 ? null
                 : JsonSerializer.Deserialize<VmsProbe>(unquoted, ProbeJsonOptions);
         }
         catch (JsonException)
         {
-            return;
+            return null;
         }
+    }
+
+    private void ApplyUploadCounts(int pending, int errors)
+    {
+        var previousPending = PendingRequestsCount;
+        var previousErrors = ErrorRequestsCount;
+        Volatile.Write(ref _pendingRequestsCount, pending);
+        Volatile.Write(ref _errorRequestsCount, errors);
+
+        if (pending != previousPending || errors != previousErrors)
+        {
+            _ = _dispatcher.BeginInvoke(() => UploadStatusChanged?.Invoke(pending, errors));
+        }
+    }
+
+    private async Task TickAsync(CancellationToken ct)
+    {
+        var probe = await ProbeAndApplyAsync(ct).ConfigureAwait(false);
         if (probe is null || string.IsNullOrWhiteSpace(probe.Url)) return;
 
         ct.ThrowIfCancellationRequested();
-
-        var pending = probe.PendingCount;
-        var errors = probe.ErrorCount;
-        if (pending != PendingRequestsCount || errors != ErrorRequestsCount)
-        {
-            PendingRequestsCount = pending;
-            ErrorRequestsCount = errors;
-            _ = _dispatcher.BeginInvoke(() => UploadStatusChanged?.Invoke(pending, errors));
-        }
 
         if (probe.IsUnauthorized)
         {

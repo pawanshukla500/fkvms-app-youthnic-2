@@ -2,8 +2,12 @@ using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows;
+using System.Windows.Threading;
+using Microsoft.Win32;
 using Youthnic.Desktop.Services;
+using Youthnic.Desktop.Views;
 
 namespace Youthnic.Desktop;
 
@@ -11,6 +15,8 @@ public partial class App : Application
 {
     private static Mutex? _instanceMutex;
     private static IntPtr _jobHandle = IntPtr.Zero;
+    private static PackingWindow? _activePackingWindow;
+    private static bool _dispatcherErrorDialogOpen;
 
     protected override void OnStartup(StartupEventArgs e)
     {
@@ -29,11 +35,140 @@ public partial class App : Application
         // terminate immediately when the main process exits.
         EnableKillOnJobClose();
 
+        // A desk may only be closed after a live VMS probe proves zero pending
+        // and zero errored uploads. UpdateChecker calls this same gate so the
+        // update/install path can never bypass it.
+        UpdateChecker.ExitAuthorizer = AuthorizeExternalExitAsync;
+
+        DispatcherUnhandledException += OnDispatcherUnhandledException;
+        AppDomain.CurrentDomain.UnhandledException += OnAppDomainUnhandledException;
+        TaskScheduler.UnobservedTaskException += OnUnobservedTaskException;
+        SystemEvents.SessionEnding += OnSessionEnding;
+
+        TryRegisterApplicationRestart();
+
         base.OnStartup(e);
+    }
+
+    /// <summary>
+    /// Registers the currently active packing desk so app-level exits (updates,
+    /// Windows logoff/shutdown) go through the same upload-safety policy as the
+    /// window's Close button and title-bar X.
+    /// </summary>
+    public static void RegisterPackingWindow(PackingWindow window)
+    {
+        _activePackingWindow = window;
+    }
+
+    public static void UnregisterPackingWindow(PackingWindow window)
+    {
+        if (ReferenceEquals(_activePackingWindow, window))
+        {
+            _activePackingWindow = null;
+        }
+    }
+
+    public static bool HasActivePackingWindow => _activePackingWindow is not null;
+
+    public static void ActivatePackingWindow()
+    {
+        var window = _activePackingWindow;
+        if (window is null) return;
+
+        if (window.WindowState == WindowState.Minimized)
+        {
+            window.WindowState = WindowState.Maximized;
+        }
+
+        window.Show();
+        window.Activate();
+    }
+
+    public static Task<bool> AuthorizeExternalExitAsync(string reason)
+    {
+        var window = _activePackingWindow;
+        return window is null
+            ? Task.FromResult(true)
+            : window.TryAuthorizeExternalExitAsync(reason);
+    }
+
+    public static void RevokeExternalExitApproval()
+    {
+        _activePackingWindow?.RevokeExitApproval();
+    }
+
+    private static void OnSessionEnding(object? sender, SessionEndingEventArgs e)
+    {
+        var window = _activePackingWindow;
+        if (window is null) return;
+
+        var decision = window.EvaluateLastKnownForShutdown();
+        if (decision.IsAllowed) return;
+
+        // Ask Windows to keep the session alive. This is also the only safe
+        // option when the last DOM probe is stale: unknown is not "clean".
+        e.Cancel = true;
+        AppLog.Warn(
+            $"Windows session ending blocked: reason={decision.Reason}, " +
+            $"pending={decision.PendingCount}, errors={decision.ErrorCount}, " +
+            $"logoff={e.Reason} — keeping desk open to protect video uploads.");
+    }
+
+    private static void OnDispatcherUnhandledException(object sender, DispatcherUnhandledExceptionEventArgs e)
+    {
+        AppLog.Error("App: unhandled UI exception", e.Exception);
+
+        if (e.Exception is OutOfMemoryException)
+        {
+            // Let Windows Error Reporting/application recovery restart the app
+            // rather than continuing in a corrupt memory state.
+            return;
+        }
+
+        e.Handled = true;
+
+        if (_dispatcherErrorDialogOpen) return;
+        _dispatcherErrorDialogOpen = true;
+        try
+        {
+            MessageBox.Show(
+                "An unexpected error was recovered. The packing desk is still running and " +
+                "VMS uploads are protected. If the screen looks wrong, use Restart Session.",
+                "Youthnic Packing Desk — recovered",
+                MessageBoxButton.OK,
+                MessageBoxImage.Warning);
+        }
+        finally
+        {
+            _dispatcherErrorDialogOpen = false;
+        }
+    }
+
+    private static void OnAppDomainUnhandledException(object? sender, UnhandledExceptionEventArgs e)
+    {
+        AppLog.Error(
+            "App: fatal unhandled exception — " +
+            (e.ExceptionObject as Exception)?.ToString());
+    }
+
+    private static void OnUnobservedTaskException(object? sender, UnobservedTaskExceptionEventArgs e)
+    {
+        AppLog.Error("App: unobserved background task exception", e.Exception);
+        e.SetObserved();
     }
 
     protected override void OnExit(ExitEventArgs e)
     {
+        try
+        {
+            SystemEvents.SessionEnding -= OnSessionEnding;
+            DispatcherUnhandledException -= OnDispatcherUnhandledException;
+            AppDomain.CurrentDomain.UnhandledException -= OnAppDomainUnhandledException;
+            TaskScheduler.UnobservedTaskException -= OnUnobservedTaskException;
+            UpdateChecker.ExitAuthorizer = null;
+        }
+        catch { }
+
         try
         {
             _instanceMutex?.ReleaseMutex();
@@ -43,6 +178,29 @@ public partial class App : Application
 
         base.OnExit(e);
         Environment.Exit(0);
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    private static extern int RegisterApplicationRestart(string? commandLine, int flags);
+
+    private static void TryRegisterApplicationRestart()
+    {
+        try
+        {
+            if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows)) return;
+
+            // Ask Windows Error Reporting/Restart Manager to relaunch the desk
+            // after a native crash or hang. Normal operator exits never trigger it.
+            var hr = RegisterApplicationRestart(null, 0);
+            if (hr != 0)
+            {
+                AppLog.Debug($"App: RegisterApplicationRestart returned 0x{hr:X8}");
+            }
+        }
+        catch (Exception ex)
+        {
+            AppLog.Debug($"App: application recovery registration skipped: {ex.Message}");
+        }
     }
 
     private static void EnableKillOnJobClose()

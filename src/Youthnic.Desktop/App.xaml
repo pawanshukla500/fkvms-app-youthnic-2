@@ -1,7 +1,8 @@
 <Application x:Class="Youthnic.Desktop.App"
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-             StartupUri="Views/SelectionWindow.xaml">
+             StartupUri="Views/SelectionWindow.xaml"
+             ShutdownMode="OnExplicitShutdown">
     <Application.Resources>
         <SolidColorBrush x:Key="FlipkartBlue" Color="#2874F0"/>
         <SolidColorBrush x:Key="MyntraPink" Color="#FF3F6C"/>

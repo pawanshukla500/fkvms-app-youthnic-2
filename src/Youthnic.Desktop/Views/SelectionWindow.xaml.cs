@@ -37,13 +37,22 @@ public partial class SelectionWindow : Window
             Refresh();
             _updateChecker.Start();
         };
+        Closing += (_, e) =>
+        {
+            // The marketplace window stays alive (hidden) while a packing
+            // desk is open. It must not become a backdoor app shutdown.
+            if (App.HasActivePackingWindow)
+            {
+                e.Cancel = true;
+                App.ActivatePackingWindow();
+            }
+        };
         Closed += (_, _) =>
         {
             _downloadCts?.Cancel();
             _updateChecker.Stop();
             _updateChecker.Dispose();
             Application.Current.Shutdown();
-            Environment.Exit(0);
         };
     }
 
@@ -129,7 +138,6 @@ public partial class SelectionWindow : Window
             else
             {
                 Application.Current.Shutdown();
-                Environment.Exit(0);
             }
         };
         window.Show();
@@ -148,7 +156,7 @@ public partial class SelectionWindow : Window
         UpdateButton.Visibility = Visibility.Visible;
     }
 
-    private void OnUpdateReadyToInstall(ReleaseInfo release, string setupPath)
+    private async void OnUpdateReadyToInstall(ReleaseInfo release, string setupPath)
     {
         _announcedUpdate = release;
         _downloadedVersion = release.Version;
@@ -171,7 +179,7 @@ public partial class SelectionWindow : Window
 
             if (res == MessageBoxResult.Yes)
             {
-                UpdateChecker.LaunchInstallerAndExit(setupPath);
+                await TryLaunchInstallerAsync(setupPath);
             }
         }
     }
@@ -247,7 +255,12 @@ public partial class SelectionWindow : Window
                 MessageBoxButton.YesNo, MessageBoxImage.Question);
             if (install == MessageBoxResult.Yes)
             {
-                UpdateChecker.LaunchInstallerAndExit(destination);
+                var launched = await TryLaunchInstallerAsync(destination);
+                if (!launched)
+                {
+                    UpdateButton.IsEnabled = true;
+                    UpdateButton.Content = $"Install v{release.Version} — ready";
+                }
             }
             else
             {
@@ -271,5 +284,18 @@ public partial class SelectionWindow : Window
                 this, $"The update could not be downloaded:{Environment.NewLine}{ex.Message}",
                 "Update failed", MessageBoxButton.OK, MessageBoxImage.Warning);
         }
+    }
+
+    private async Task<bool> TryLaunchInstallerAsync(string setupPath)
+    {
+        var launched = await UpdateChecker.LaunchInstallerAndExitAsync(
+            setupPath, "install the update");
+
+        if (!launched)
+        {
+            App.RevokeExternalExitApproval();
+        }
+
+        return launched;
     }
 }

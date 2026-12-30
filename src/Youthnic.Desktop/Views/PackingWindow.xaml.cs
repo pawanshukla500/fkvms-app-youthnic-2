@@ -83,6 +83,17 @@ public partial class PackingWindow : Window
     /// <summary>True when closing window to return to marketplace selection rather than exiting.</summary>
     public bool IsSwitchingDesk { get; private set; }
 
+    private enum CloseIntent
+    {
+        ExitApplication,
+        SwitchDesk
+    }
+
+    private readonly UploadExitGuard _exitGuard;
+    private CloseIntent _closeIntent = CloseIntent.ExitApplication;
+    private bool _exitApproved;
+    private bool _exitCheckInProgress;
+    private bool _cleanupDone;
     private bool _isClosing;
 
 
@@ -177,6 +188,22 @@ public partial class PackingWindow : Window
         _automation.StateChanged += OnAutomationStateChanged;
 
         _automation.UploadStatusChanged += OnUploadStatusChanged;
+
+
+
+        _exitGuard = new UploadExitGuard(
+
+            token => _automation.RefreshUploadSafetySnapshotAsync(token),
+
+            () => _automation.GetUploadSafetySnapshot(),
+
+            () => _automation.IsPackingActive);
+
+        App.RegisterPackingWindow(this);
+
+        Closed += (_, _) => App.UnregisterPackingWindow(this);
+
+
 
         _automation.StatusChanged += message =>
 
@@ -436,7 +463,7 @@ public partial class PackingWindow : Window
 
 
 
-    private void OnUpdateReadyToInstall(ReleaseInfo release, string setupPath)
+    private async void OnUpdateReadyToInstall(ReleaseInfo release, string setupPath)
 
     {
 
@@ -486,7 +513,7 @@ public partial class PackingWindow : Window
 
             {
 
-                UpdateChecker.LaunchInstallerAndExit(setupPath);
+                await TryLaunchInstallerAsync(setupPath);
 
             }
 
@@ -654,7 +681,17 @@ public partial class PackingWindow : Window
 
             {
 
-                UpdateChecker.LaunchInstallerAndExit(destination);
+                var launched = await TryLaunchInstallerAsync(destination);
+
+                if (!launched)
+
+                {
+
+                    PackingUpdateButton.IsEnabled = true;
+
+                    PackingUpdateButton.Content = $"Install v{release.Version} — ready";
+
+                }
 
             }
 
@@ -701,6 +738,32 @@ public partial class PackingWindow : Window
                 "Update failed", MessageBoxButton.OK, MessageBoxImage.Warning);
 
         }
+
+    }
+
+
+
+    private async Task<bool> TryLaunchInstallerAsync(string setupPath)
+
+    {
+
+        var launched = await UpdateChecker.LaunchInstallerAndExitAsync(
+
+            setupPath, "install the update");
+
+
+
+        if (!launched)
+
+        {
+
+            App.RevokeExternalExitApproval();
+
+        }
+
+
+
+        return launched;
 
     }
 
@@ -770,6 +833,14 @@ public partial class PackingWindow : Window
 
         {
 
+            // Attach before navigation so even an early close request is checked
+
+            // against the live page rather than assumed safe.
+
+            _automation.Attach(WebView);
+
+
+
             await WebView.EnsureCoreWebView2Async(environment);
 
             await WebView.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(ScanObserver.Script);
@@ -785,6 +856,8 @@ public partial class PackingWindow : Window
         {
 
             if (_isClosing) return;
+
+            _automation.Stop();
 
             AppLog.Error("PackingWindow: WebView2 initialization failed", ex);
 
@@ -1124,7 +1197,9 @@ public partial class PackingWindow : Window
 
     {
 
-        IsSwitchingDesk = true;
+        if (_exitCheckInProgress) return;
+
+        _closeIntent = CloseIntent.SwitchDesk;
 
         Close();
 
@@ -1136,7 +1211,9 @@ public partial class PackingWindow : Window
 
     {
 
-        IsSwitchingDesk = false;
+        if (_exitCheckInProgress) return;
+
+        _closeIntent = CloseIntent.ExitApplication;
 
         Close();
 
@@ -1144,7 +1221,7 @@ public partial class PackingWindow : Window
 
 
 
-    private void CloseButton_Click(object sender, RoutedEventArgs e) => Close();
+    private void CloseButton_Click(object sender, RoutedEventArgs e) => ExitAppButton_Click(sender, e);
 
 
 
@@ -1198,105 +1275,417 @@ public partial class PackingWindow : Window
 
 
 
+    private async Task RequestSafeCloseAsync()
+
+    {
+
+        _exitCheckInProgress = true;
+
+        SetExitUiBusy(true);
+
+        try
+
+        {
+
+            StatusText.Text = "Checking VMS uploads before closing…";
+
+            var decision = await _exitGuard.CheckFreshAsync(packingCloseConfirmed: false);
+
+
+
+            if (decision.RequiresPackingConfirmation)
+
+            {
+
+                var confirm = MessageBox.Show(
+
+                    this,
+
+                    "An active packing session is running. Close anyway?",
+
+                    "Confirm close",
+
+                    MessageBoxButton.YesNo,
+
+                    MessageBoxImage.Warning);
+
+
+
+                if (confirm != MessageBoxResult.Yes)
+
+                {
+
+                    StatusText.Text = string.Empty;
+
+                    _closeIntent = CloseIntent.ExitApplication;
+
+                    return;
+
+                }
+
+
+
+                decision = _exitGuard.CheckLastKnown(packingCloseConfirmed: true);
+
+            }
+
+
+
+            if (!decision.IsAllowed)
+
+            {
+
+                _closeIntent = CloseIntent.ExitApplication;
+
+                ShowExitBlocked(decision);
+
+                return;
+
+            }
+
+
+
+            ApproveExit(_closeIntent);
+
+        }
+
+        catch (Exception ex)
+
+        {
+
+            AppLog.Error("PackingWindow: exit safety check failed", ex);
+
+            ShowExitBlocked(UploadExitDecision.Block(UploadExitBlockReason.UploadStateUnknown));
+
+        }
+
+        finally
+
+        {
+
+            _exitCheckInProgress = false;
+
+            SetExitUiBusy(false);
+
+        }
+
+    }
+
+
+
+    /// <summary>
+
+    /// App-level gate used by update/install and other external exits. The
+
+    /// caller may proceed only when this returns true.
+
+    /// </summary>
+
+    public async Task<bool> TryAuthorizeExternalExitAsync(string reason)
+
+    {
+
+        if (_exitApproved) return true;
+
+        if (_exitCheckInProgress) return false;
+
+
+
+        _exitCheckInProgress = true;
+
+        SetExitUiBusy(true);
+
+        try
+
+        {
+
+            StatusText.Text = $"Verifying VMS uploads before {reason}…";
+
+            var decision = await _exitGuard.CheckFreshAsync(packingCloseConfirmed: true);
+
+            if (!decision.IsAllowed)
+
+            {
+
+                _closeIntent = CloseIntent.ExitApplication;
+
+                ShowExitBlocked(decision);
+
+                return false;
+
+            }
+
+
+
+            _exitApproved = true;
+
+            _isClosing = true;
+
+            IsSwitchingDesk = false;
+
+            return true;
+
+        }
+
+        catch (Exception ex)
+
+        {
+
+            AppLog.Error("PackingWindow: external exit safety check failed", ex);
+
+            ShowExitBlocked(UploadExitDecision.Block(UploadExitBlockReason.UploadStateUnknown));
+
+            return false;
+
+        }
+
+        finally
+
+        {
+
+            _exitCheckInProgress = false;
+
+            SetExitUiBusy(false);
+
+        }
+
+    }
+
+
+
+    /// <summary>
+
+    /// Synchronous last-known check for Windows logoff/shutdown. The policy
+
+    /// rejects stale state, so an old "zero" cannot approve a shutdown.
+
+    /// </summary>
+
+    public UploadExitDecision EvaluateLastKnownForShutdown() =>
+
+        _exitGuard.CheckLastKnown(packingCloseConfirmed: false);
+
+
+
+    /// <summary>
+
+    /// Undoes an approval if the installer could not be launched and the desk
+
+    /// must keep running.
+
+    /// </summary>
+
+    public void RevokeExitApproval()
+
+    {
+
+        if (_cleanupDone) return;
+
+        _exitApproved = false;
+
+        _isClosing = false;
+
+    }
+
+
+
+    private void ApproveExit(CloseIntent intent)
+
+    {
+
+        _exitApproved = true;
+
+        _isClosing = true;
+
+        IsSwitchingDesk = intent == CloseIntent.SwitchDesk;
+
+        Close();
+
+    }
+
+
+
+    private void SetExitUiBusy(bool busy)
+
+    {
+
+        Cursor = busy ? System.Windows.Input.Cursors.Wait : null;
+
+        PackingUpdateButton.IsEnabled = !busy;
+
+        CheckUpdatesButton.IsEnabled = !busy;
+
+        SettingsButton.IsEnabled = !busy;
+
+    }
+
+
+
+    private void ShowExitBlocked(UploadExitDecision decision)
+
+    {
+
+        string title;
+
+        string message;
+
+        string status;
+
+
+
+        switch (decision.Reason)
+
+        {
+
+            case UploadExitBlockReason.PendingUploads:
+
+            case UploadExitBlockReason.ErrorUploads:
+
+            case UploadExitBlockReason.PendingAndErrorUploads:
+
+                title = "DO NOT CLOSE — VMS uploads are not finished";
+
+                status = $"Exit blocked — {decision.PendingCount} pending, {decision.ErrorCount} error upload(s).";
+
+                message = $"""
+CRITICAL: RECORDED PACKING VIDEOS ARE STILL IN VMS!
+
+
+
+• Pending Uploads: {decision.PendingCount}
+
+• Stuck / Error Videos: {decision.ErrorCount}
+
+
+
+Closing now would interrupt or abort video uploads. Without recorded
+video proof, marketplace return and weight-dispute claims can be rejected.
+
+
+
+Wait until the counter reaches 0. If there are errors, open the Error
+Requests tab in VMS and click 'Mass Retry'.
+
+
+
+This application cannot close while any upload is pending or stuck.
+""";
+
+                break;
+
+
+
+            case UploadExitBlockReason.PackingSessionActive:
+
+                title = "Packing session still active";
+
+                status = "Exit blocked — packing session is still active.";
+
+                message = "The VMS is still in an active packing session. " +
+
+                          "Finish or disconnect the session, then try closing again.";
+
+                break;
+
+
+
+            default:
+
+                title = "Exit blocked — upload status cannot be verified";
+
+                status = "Exit blocked — could not verify VMS uploads.";
+
+                message = "The application could not get a fresh upload count from the live VMS page." +
+
+                          Environment.NewLine + Environment.NewLine +
+
+                          "Keep the desk open. If the VMS page is unresponsive, use Restart Session, " +
+
+                          "wait for it to reconnect and for uploads to finish, then try again.";
+
+                break;
+
+        }
+
+
+
+        AppLog.Warn(
+
+            $"PackingWindow: exit blocked — reason={decision.Reason}, " +
+
+            $"pending={decision.PendingCount}, errors={decision.ErrorCount}, intent={_closeIntent}");
+
+        StatusText.Text = status;
+
+        UploadStatusText.Text = decision.Reason switch
+
+        {
+
+            UploadExitBlockReason.PackingSessionActive => "● Uploads clean — packing session still active",
+
+            _ when decision.PendingCount > 0 || decision.ErrorCount > 0 =>
+
+                $"⚠ {decision.PendingCount} pending / {decision.ErrorCount} error upload(s) — DO NOT CLOSE",
+
+            _ => "⚠ Upload status unknown — DO NOT CLOSE"
+
+        };
+
+        UploadStatusText.Foreground = new System.Windows.Media.SolidColorBrush(
+
+            decision.Reason == UploadExitBlockReason.PackingSessionActive
+
+                ? System.Windows.Media.Color.FromRgb(0x34, 0xD3, 0x99)
+
+                : System.Windows.Media.Color.FromRgb(0xF5, 0x9E, 0x0B));
+
+
+
+        MessageBox.Show(this, message, title, MessageBoxButton.OK, MessageBoxImage.Warning);
+
+    }
+
+
+
     private void Window_Closing(object? sender, CancelEventArgs e)
 
     {
 
+        if (!_exitApproved)
+
+        {
+
+            // Closing is a two-phase operation: cancel this synchronous event,
+
+            // probe the live VMS page, then call Close() again only if the
+
+            // upload policy allows it. This prevents stale 700 ms poll data
+
+            // from ever being used to approve an exit.
+
+            e.Cancel = true;
+
+
+
+            if (!_exitCheckInProgress)
+
+            {
+
+                _ = RequestSafeCloseAsync();
+
+            }
+
+            return;
+
+        }
+
+
+
+        if (_cleanupDone) return;
+
+        _cleanupDone = true;
+
         _isClosing = true;
-
-        var pending = _automation.PendingRequestsCount;
-
-        var errors = _automation.ErrorRequestsCount;
-
-
-
-        // Hard safety guard: block accidental closing when recorded videos are still uploading or stuck in error
-
-        if (pending > 0 || errors > 0)
-
-        {
-
-            var warningMessage = $"""
-CRITICAL WARNING: RECORDED PACKING VIDEOS STILL IN VMS!
-
-• Pending Uploads: {pending}
-• Stuck / Error Videos: {errors}
-
-Closing the application right now will interrupt or abort video uploads!
-Without recorded video proof, marketplace customer return claims and weight dispute claims will be REJECTED.
-
-What you must do:
-1. If Pending > 0: Wait a few seconds until uploads finish and counter reaches 0.
-2. If Error > 0: In the VMS panel on the right, click 'Mass Retry' to upload stuck videos.
-
-Are you SURE you want to FORCE CLOSE anyway? (Not recommended)
-""";
-
-            var result = MessageBox.Show(
-
-                this,
-
-                warningMessage,
-
-                "DO NOT CLOSE — Stuck/Pending Videos in VMS",
-
-                MessageBoxButton.YesNo,
-
-                MessageBoxImage.Warning);
-
-
-
-            if (result != MessageBoxResult.Yes)
-
-            {
-
-                _isClosing = false;
-
-                IsSwitchingDesk = false;
-
-                e.Cancel = true;
-
-                return;
-
-            }
-
-
-
-            AppLog.Warn($"Operator manually force-closed desk with {pending} pending and {errors} error requests stuck!");
-
-        }
-
-        else if (_automation.IsPackingActive)
-
-        {
-
-            var result = MessageBox.Show(
-
-                this,
-
-                "An active packing session is running. Close anyway?",
-
-                "Confirm close",
-
-                MessageBoxButton.YesNo,
-
-                MessageBoxImage.Warning);
-
-            if (result != MessageBoxResult.Yes)
-
-            {
-
-                _isClosing = false;
-
-                IsSwitchingDesk = false;
-
-                e.Cancel = true;
-
-                return;
-
-            }
-
-        }
 
 
 

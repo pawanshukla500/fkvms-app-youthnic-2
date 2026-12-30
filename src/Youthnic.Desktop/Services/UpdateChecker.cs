@@ -227,10 +227,39 @@ public sealed class UpdateChecker : IDisposable
         }
     }
 
-    /// <summary>Launches the downloaded Inno installer and exits this process so the
-    /// installer can overwrite the running exe (install-over).</summary>
-    public static void LaunchInstallerAndExit(string setupPath)
+    /// <summary>
+    /// App-level exit gate used before starting the installer. Wired by
+    /// <see cref="App"/> so updates cannot bypass the pending-upload guard.
+    /// </summary>
+    public static Func<string, Task<bool>>? ExitAuthorizer { get; set; }
+
+    /// <summary>
+    /// Launches the downloaded Inno installer only after the app-level exit gate
+    /// confirms no VMS uploads are pending or stuck. Returns false when the exit
+    /// was blocked or the installer could not be started; the app keeps running.
+    /// </summary>
+    public static async Task<bool> LaunchInstallerAndExitAsync(string setupPath, string reason)
     {
+        if (ExitAuthorizer is not null)
+        {
+            bool authorized;
+            try
+            {
+                authorized = await ExitAuthorizer(reason).ConfigureAwait(true);
+            }
+            catch (Exception ex)
+            {
+                AppLog.Error("UpdateChecker: exit authorization failed", ex);
+                authorized = false;
+            }
+
+            if (!authorized)
+            {
+                AppLog.Warn($"UpdateChecker: installer launch blocked by upload safety gate ({reason})");
+                return false;
+            }
+        }
+
         AppLog.Info("UpdateChecker: launching downloaded installer — " + setupPath);
         try
         {
@@ -244,10 +273,12 @@ public sealed class UpdateChecker : IDisposable
                 "Update Failed to Launch",
                 System.Windows.MessageBoxButton.OK,
                 System.Windows.MessageBoxImage.Error);
-            return; // Keep running so packing operations are not interrupted if launch fails
+            return false; // Keep running so packing operations are not interrupted if launch fails
         }
+
         System.Windows.Application.Current.Shutdown();
         Environment.Exit(0);
+        return true;
     }
 
     /// <summary>Directory path where downloaded installer updates are stored.</summary>

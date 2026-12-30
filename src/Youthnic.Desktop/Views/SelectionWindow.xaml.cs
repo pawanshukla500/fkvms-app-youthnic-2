@@ -245,8 +245,8 @@ public partial class SelectionWindow : Window
                     throw new InvalidOperationException(
                         $"The downloaded installer does not match v{release.Version}. Please try again.");
                 }
-                _downloadedVersion = release.Version;
             }
+            _downloadedVersion = release.Version;
 
             DownloadProgressText.Visibility = Visibility.Collapsed;
 

@@ -124,6 +124,14 @@ if (mappingState.IsReady)
 else
     logger.LogWarning("Mapping pending: {Detail}. /api/lookup will return 503 mapping_pending until FS_* mapping variables are provided.", mappingState.PendingDetail);
 
+// --- Public legal pages for Meta Business / WhatsApp Business Platform ---
+app.MapGet("/privacy-policy", () => Results.File(
+    Path.Combine(app.Environment.WebRootPath!, "privacy-policy.html"), "text/html"));
+app.MapGet("/terms-and-conditions", () => Results.File(
+    Path.Combine(app.Environment.WebRootPath!, "terms-and-conditions.html"), "text/html"));
+app.MapGet("/data-deletion", () => Results.File(
+    Path.Combine(app.Environment.WebRootPath!, "data-deletion.html"), "text/html"));
+
 // --- Endpoints ---
 app.MapGet("/health", async Task<IResult> (DatabasePinger pinger, MappingRuntimeState state, LookupApiOptions opts, CancellationToken ct) =>
 {
